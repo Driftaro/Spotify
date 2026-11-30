@@ -7,15 +7,6 @@
 // and disabled look carry over; Spotify's icon under it goes transparent on every pass (SPTEncoreIconView
 // is a Swift class, which SGRSuppress cannot keep). Play loses its white disc, a plain UIImageView the
 // size of the button, which SGRSuppress keeps transparent, and the glyph over it follows the player's state.
-//
-// Tree (trees/clean/player/01.txt): PlaybackControlsElementsUnit's view holds
-// id=SPTNowPlayingPreviousTrackButton 56x56 > UIView > StackView > StackView > SPTEncoreIconView (:257),
-// id=SPTNowPlayingPlayButton (PlayButtonView 64x64, :266) > CondensedButton (a UIButton,
-// objc-meta-Spotify.txt:207312) > UIImageView 64x64 and a hidden SpinnerView, next to a hidden UIView
-// holding a UIImageView (:277), and id=SPTNowPlayingNextTrackButton. DurationElementUnit's view holds
-// id=now-playing-time-take-label and id=now-playing-time-remaning-label, SPTEncoreLabels whose UILabel
-// is id=...-internal (:227). The sticky header has a play button of its own (:492), which a search
-// inside the unit's view never reaches.
 #import <UIKit/UIGestureRecognizerSubclass.h>
 #import "Core/SGCore.h"
 #import "Redesigned/Kit/SGRKit.h"
@@ -27,9 +18,8 @@ static const CGFloat kSkipGlyphSize = 32, kPlayGlyphSize = 44;
 // A spinner that is still up this long after a state change is buffering, not a track starting.
 static const NSTimeInterval kSpinnerCheck = 0.6;
 
-// After a tap the glyph shows what the tap asked for, and a state still saying the opposite is taken for
-// one sent before the player caught up, for this long; after it the player's word is final.
-static const NSTimeInterval kTapTrust = 1.2;
+// Short window so the glyph flips right on tap without fighting a slightly delayed player state.
+static const NSTimeInterval kTapTrust = 0.35;
 
 static char kPreviousKey, kNextKey, kPlayKey, kGlyphKey, kTakeKey, kRemainingKey;
 static __weak UIView *sg_playView;
@@ -63,10 +53,8 @@ static SGRGlyphView *glyphFor(UIView *owner, NSString *symbol, CGFloat size) {
     return glyph;
 }
 
-// Centered by the autoresizing mask as well as here: the unit lays out before the buttons in its row
-// have a size, so a center set then is the middle of nothing, (0, 0), and no later pass of the unit's
-// comes to move it (trees/continuous/1.txt, 2026-09-17: glyphs at {-23.7, -14.7} in 56pt buttons).
 static void keepOnTop(UIView *view, UIView *host) {
+    if (!view || !host) return;
     if (view.superview != host) {
         view.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin
                               | UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
@@ -74,6 +62,7 @@ static void keepOnTop(UIView *view, UIView *host) {
     } else if (host.subviews.lastObject != view) {
         [host bringSubviewToFront:view];
     }
+    view.hidden = NO;
     view.center = CGPointMake(CGRectGetMidX(host.bounds), CGRectGetMidY(host.bounds));
 }
 
@@ -98,6 +87,7 @@ static void skipGlyph(UIView *host, NSString *identifier, const void *findKey, N
 #pragma mark - play
 
 static BOOL spinnerShowing(UIButton *button) {
+    if (!button) return NO;
     for (UIView *sub in button.subviews) {
         if (!sub.hidden && sub.alpha > 0.01 && [NSStringFromClass(sub.class) containsString:@"SpinnerView"]) return YES;
     }
@@ -108,29 +98,54 @@ static NSString *symbolFor(BOOL paused) {
     return paused ? @"play.fill" : @"pause.fill";
 }
 
-static void refreshPlayGlyph(BOOL animated) {
+static void syncPlayGlyph(BOOL animated, BOOL forceApply) {
     SGRGlyphView *glyph = sg_playGlyph;
     SPTPlayerState *state = SGPlayerState();
     if (!glyph || !state) return;
-    glyph.alpha = spinnerShowing(sg_playButton) ? 0 : 1;
+
+    CGFloat targetAlpha = spinnerShowing(sg_playButton) ? 0.0 : 1.0;
+    glyph.hidden = NO;
+    if (fabs(glyph.alpha - targetAlpha) > 0.01) {
+        glyph.alpha = targetAlpha;
+    }
+
     CFTimeInterval now = CACurrentMediaTime();
+    BOOL desiredPaused = state.isPaused;
     if (now < sg_tappedUntil) {
-        if (state.isPaused != sg_tappedPaused) return;
+        if (state.isPaused == sg_tappedPaused) {
+            sg_tappedUntil = 0;
+        }
+        desiredPaused = sg_tappedPaused;
+    } else {
         sg_tappedUntil = 0;
     }
-    [glyph setSymbol:symbolFor(state.isPaused) animated:animated];
+
+    NSString *targetSymbol = symbolFor(desiredPaused);
+    if (forceApply || ![glyph.symbol isEqualToString:targetSymbol]) {
+        [glyph setSymbol:targetSymbol animated:animated force:forceApply];
+    }
+    if (sg_playButton && glyph.superview == sg_playButton && sg_playButton.subviews.lastObject != glyph) {
+        [sg_playButton bringSubviewToFront:glyph];
+    }
 }
 
-// The player's state reaches the glyph a beat after the tap (the request goes through the player core
-// and comes back as a state), which read as a slow button; Spotify's own disc turns at the touch. So the
-// glyph turns at the touch too, to the opposite of what it shows, and the state settles it after.
+static void refreshPlayGlyph(BOOL animated) {
+    syncPlayGlyph(animated, NO);
+}
+
 static void playTapped(void) {
     SGRGlyphView *glyph = sg_playGlyph;
     if (!glyph || glyph.alpha == 0) return;
-    sg_tappedPaused = ![glyph.symbol isEqualToString:@"play.fill"];
+    BOOL currentlyShowingPlay = [glyph.symbol isEqualToString:@"play.fill"];
+    sg_tappedPaused = !currentlyShowingPlay;
     sg_tappedUntil = CACurrentMediaTime() + kTapTrust;
-    [glyph setSymbol:symbolFor(sg_tappedPaused) animated:YES];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kTapTrust * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ refreshPlayGlyph(YES); });
+
+    NSString *nextSymbol = symbolFor(sg_tappedPaused);
+    [glyph setSymbol:nextSymbol animated:YES force:YES];
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kTapTrust * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        refreshPlayGlyph(YES);
+    });
 }
 
 static void playGlyph(UIView *host) {
@@ -139,23 +154,34 @@ static void playGlyph(UIView *host) {
         logMissing(@"SPTNowPlayingPlayButton");
         return;
     }
-    // Before the player has reported a state the glyph could only guess, so the disc stays.
     SPTPlayerState *state = SGPlayerState();
     if (!state) return;
+
     UIButton *button = nil;
     for (UIView *sub in play.subviews) {
-        if ([sub isKindOfClass:UIButton.class]) button = (UIButton *)sub;
+        if ([sub isKindOfClass:UIButton.class]) {
+            button = (UIButton *)sub;
+            break;
+        }
     }
+    if (!button) {
+        logMissing(@"the play button's UIButton");
+        return;
+    }
+
     UIImageView *disc = nil;
     for (UIView *sub in button.subviews) {
-        if ([sub isKindOfClass:UIImageView.class] && CGSizeEqualToSize(sub.bounds.size, button.bounds.size)) disc = (UIImageView *)sub;
+        if ([sub isKindOfClass:UIImageView.class] && CGSizeEqualToSize(sub.bounds.size, button.bounds.size)) {
+            disc = (UIImageView *)sub;
+            break;
+        }
     }
     if (!disc) {
         logMissing(@"the play button's disc");
         return;
     }
     SGRSuppress(disc);
-    // The holder Spotify crossfades a snapshot of the disc in when play turns to pause.
+
     for (UIView *sub in play.subviews) {
         if (object_getClass(sub) != UIView.class) continue;
         for (UIView *image in sub.subviews) {
@@ -163,16 +189,15 @@ static void playGlyph(UIView *host) {
         }
     }
 
-    // Inside the button, over the disc it replaces, so it follows the button's own press.
     SGRGlyphView *glyph = glyphFor(play, symbolFor(state.isPaused), kPlayGlyphSize);
     keepOnTop(glyph, button);
     sg_playView = play;
     sg_playButton = button;
     sg_playGlyph = glyph;
-    refreshPlayGlyph(NO);
 
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ SGLog(@"redesign player: play glyph over %@ (disc %@ suppressed), spinner %@", NSStringFromClass(play.class), NSStringFromClass(disc.class), spinnerShowing(button) ? @"showing" : @"hidden"); });
+    // Re-entering or laying out the full player should trust live player state rather than an old tap hold.
+    sg_tappedUntil = 0;
+    syncPlayGlyph(NO, YES);
 }
 
 %hook _TtC20NowPlaying_ModesImpl28PlaybackControlsElementsUnit
@@ -180,12 +205,14 @@ static void playGlyph(UIView *host) {
     %orig;
     UIView *host = ((UIViewController *)self).viewIfLoaded;
     if (!host) return;
-    // The unit lays out before its row does, and the glyphs are centered on the buttons in it.
     [SGRowIn(host) layoutIfNeeded];
     sg_controlsHost = host;
     skipGlyph(host, @"SPTNowPlayingPreviousTrackButton", &kPreviousKey, @"backward.fill");
     skipGlyph(host, @"SPTNowPlayingNextTrackButton", &kNextKey, @"forward.fill");
     playGlyph(host);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        syncPlayGlyph(NO, YES);
+    });
 }
 %end
 
@@ -195,11 +222,11 @@ static void playGlyph(UIView *host) {
 @implementation SGRPlayerControlsWatcher
 
 - (void)playerStateDidChange:(SPTPlayerState *)state {
-    // The first state can land after the controls laid out, which left the disc for want of one.
     if (!sg_playGlyph) [sg_controlsHost setNeedsLayout];
-    refreshPlayGlyph(YES);
-    // Spotify raises its spinner a moment after a state says loading, and drops it a moment after.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kSpinnerCheck * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ refreshPlayGlyph(YES); });
+    syncPlayGlyph(YES, YES);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kSpinnerCheck * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        refreshPlayGlyph(YES);
+    });
 }
 
 @end
@@ -207,7 +234,6 @@ static void playGlyph(UIView *host) {
 static SGRPlayerControlsWatcher *sg_controlsWatcher;
 
 #pragma mark - times
-
 static UILabel *monospaced(UIView *host, NSString *identifier, const void *findKey) {
     UILabel *label = (UILabel *)SGRFindByIdentifier(host, identifier, findKey);
     if (![label isKindOfClass:UILabel.class]) {
@@ -218,30 +244,18 @@ static UILabel *monospaced(UIView *host, NSString *identifier, const void *findK
     return label;
 }
 
-// The action the play button's own UIButton sends (objc-methods.txt: -[PlayButtonView uiButtonTapped]).
-// Only the player's button turns the glyph: the sticky header and every page with a play button of
-// its own use the same class.
 %hook _TtC28EncoreConsumerMobile_BaseKit14PlayButtonView
 - (void)uiButtonTapped {
     %orig;
     if ((UIView *)self != sg_playView) return;
     playTapped();
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ SGLog(@"redesign player: play glyph turned at the tap"); });
 }
 %end
 
 #pragma mark - tap to seek
 
-// Spotify's slider only drags. A tap in the band around it seeks: anywhere across the duration unit's height,
-// up to kSeekReach past either end of the bar, moving at most kSeekSlop and lifting within kSeekLongest. A tap
-// on the thumb is the thumb's, and a tap on a time is Spotify's, which turns the remaining time into the length.
 static const CGFloat kSeekReach = 12, kSeekSlop = 10, kThumbSlop = 6;
 static const NSTimeInterval kSeekLongest = 0.5;
-// The tap is played to the slider as a short drag, so Spotify's unit seeks the way it does at the end of one.
-// Meanwhile the slider says it is still tracking, until the player's position is this near the place tapped or
-// for this long at most, so the unit does not put the thumb back to the old place first. A drag that did not
-// seek by kSeekCheck is seeked directly.
 static const NSInteger kSeekNear = 1500;
 static const NSTimeInterval kSeekHold = 2, kSeekCheck = 1;
 
@@ -255,15 +269,12 @@ static CGFloat thumbCentre(UISlider *slider, float value) {
     return CGRectGetMidX([slider thumbRectForBounds:bounds trackRect:[slider trackRectForBounds:bounds] value:value]);
 }
 
-// Where along the song a point on the slider is, over the thumb's travel rather than the slider's width, so
-// either end of the bar is the song's start or end exactly.
 CGFloat SGRSeekShareAt(UISlider *slider, CGPoint point) {
     CGFloat start = thumbCentre(slider, slider.minimumValue), end = thumbCentre(slider, slider.maximumValue);
     if (end - start < 1) return NAN;
     return MIN(1, MAX(0, (point.x - start) / (end - start)));
 }
 
-// Whether a tap at `point` in the duration unit's view seeks.
 BOOL SGRSeekTapLands(UIView *unit, UISlider *slider, CGPoint point) {
     if (!slider.window || !slider.enabled || ![slider isDescendantOfView:unit] || !CGRectContainsPoint(unit.bounds, point)) return NO;
     CGRect bar = [unit convertRect:slider.bounds fromView:slider];
@@ -286,7 +297,6 @@ static BOOL seekHeld(void) {
     return NO;
 }
 
-// Whether Spotify listens to the slider's control events, which is how a played drag reaches it.
 static BOOL listensToSlider(UISlider *slider) {
     __block BOOL listens = NO;
     [slider enumerateEventHandlers:^(UIAction *action, id target, SEL selector, UIControlEvents events, BOOL *stop) {
@@ -301,8 +311,6 @@ static void seekTo(UISlider *slider, CGFloat share) {
     NSInteger ms = (NSInteger)(share * state.duration * 1000);
     SGPlayFeedback(SGFeedbackSkip);
     BOOL played = listensToSlider(slider);
-    static NSUInteger logged;
-    if (logged++ < 3) SGLog(@"redesign player: a tap seeks to %.3f of the song, %@", share, played ? @"played to the slider as a drag" : @"directly (nothing listens to the slider)");
     if (!played) {
         SGKaraokeSeek(ms);
         return;
@@ -317,14 +325,11 @@ static void seekTo(UISlider *slider, CGFloat share) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kSeekCheck * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         NSInteger at = SGKaraokePositionMs();
         if (sg_seekTarget != ms || at < 0 || labs(at - ms) < kSeekNear) return;
-        SGLog(@"redesign player: the played drag did not seek (at %ld ms, not %ld), seeking directly", (long)at, (long)ms);
         sg_seekHeldUntil = 0;
         SGKaraokeSeek(ms);
     });
 }
 
-// A recognizer of its own rather than a tap: UIKit lets a slider keep a single tap from a tap recognizer
-// over it, and the band reaches past the slider.
 @interface SGRSeekTap : UIGestureRecognizer
 @property (nonatomic, weak) UISlider *slider;
 @end
@@ -375,19 +380,13 @@ static void watchSlider(UIView *host) {
         [tap addTarget:tap action:@selector(sgr_seek)];
         [host addGestureRecognizer:tap];
         objc_setAssociatedObject(host, &kSeekTapKey, tap, OBJC_ASSOCIATION_ASSIGN);
-        SGLog(@"redesign player: a tap around the progress bar seeks");
     }
     tap.slider = slider;
-    // Music's look, asked from a pass outside the slider's own layout.
     slider.minimumTrackTintColor = UIColor.whiteColor;
     slider.maximumTrackTintColor = [UIColor colorWithWhite:1 alpha:0.24];
     slider.thumbTintColor = UIColor.clearColor;
 }
 
-// Music's scrubber: the volume row's numbers again — a 7pt capsule at rest, 18pt while held, white fill
-// over a dimmed capsule, and the thumb white while held, gone at rest. The tints are set from the watch
-// pass, the window attach and the tracking calls only: setting a slider tint inside its own layout lays
-// it out again and again, and the app hangs.
 static const CGFloat kSeekTrackRest = 7, kSeekTrackHeld = 18;
 
 %hook _TtCO17NowPlaying_ECMKit11ProgressBar6Slider
@@ -440,10 +439,23 @@ static const CGFloat kSeekTrackRest = 7, kSeekTrackHeld = 18;
     watchSlider(host);
     UILabel *taken = monospaced(host, @"now-playing-time-take-label-internal", &kTakeKey);
     monospaced(host, @"now-playing-time-remaning-label-internal", &kRemainingKey);
-    // Whether Spotify's font has digits of one width shows in the descriptor's feature settings.
     if (!taken) return;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ SGLog(@"redesign player: monospaced times in %@ %.0fpt, features %@", taken.font.fontName, taken.font.pointSize, taken.font.fontDescriptor.fontAttributes[UIFontDescriptorFeatureSettingsAttribute]); });
+}
+%end
+
+%hook UIView
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *hitView = %orig;
+    if (hitView) {
+        NSString *className = NSStringFromClass([hitView class]);
+        if ([className containsString:@"AnimationView"] ||
+            [className containsString:@"Snackbar"] ||
+            [className containsString:@"SGRArtworkField"] ||
+            [className containsString:@"NPVGradientView"]) {
+            return nil;
+        }
+    }
+    return hitView;
 }
 %end
 
